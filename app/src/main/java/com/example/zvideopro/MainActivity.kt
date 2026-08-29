@@ -13,8 +13,13 @@ import android.util.Log
 import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -31,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -49,6 +55,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.zvideopro.gif.AppScreen
+import com.example.zvideopro.gif.ExportState
+import com.example.zvideopro.gif.GifEditorViewModel
+import com.example.zvideopro.gif.GifOutput
+import com.example.zvideopro.gif.GifSource
+import com.example.zvideopro.gif.GifSpec
+import com.example.zvideopro.gif.ui.GifEditorScreen
+import com.example.zvideopro.gif.ui.GifResultScreen
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.ffmpeg.FFmpeg
@@ -59,24 +74,24 @@ import java.io.File
 
 // ── Design Tokens ──────────────────────────────────────────────────────────────
 
-private val Navy900     = Color(0xFF0A0D14)
-private val Navy800     = Color(0xFF0F1521)
-private val Navy700     = Color(0xFF131827)
-private val Navy600     = Color(0xFF1A2235)
-private val Navy500     = Color(0xFF1E2A40)
+internal val Navy900     = Color(0xFF0A0D14)
+internal val Navy800     = Color(0xFF0F1521)
+internal val Navy700     = Color(0xFF131827)
+internal val Navy600     = Color(0xFF1A2235)
+internal val Navy500     = Color(0xFF1E2A40)
 
-private val Blue600     = Color(0xFF2B4FD0)
-private val Blue500     = Color(0xFF3B5EE8)
-private val Blue400     = Color(0xFF5B8FFF)
+internal val Blue600     = Color(0xFF2B4FD0)
+internal val Blue500     = Color(0xFF3B5EE8)
+internal val Blue400     = Color(0xFF5B8FFF)
 
-private val Purple500   = Color(0xFF6D28D9)
+internal val Purple500   = Color(0xFF6D28D9)
 
-private val TextPrimary   = Color(0xFFD0D8F0)
-private val TextSecondary = Color(0xFF7B8BAA)
-private val TextMuted     = Color(0xFF404A65)
+internal val TextPrimary   = Color(0xFFD0D8F0)
+internal val TextSecondary = Color(0xFF7B8BAA)
+internal val TextMuted     = Color(0xFF404A65)
 
-private val StatusSuccess = Color(0xFF10B981)
-private val StatusError   = Color(0xFFEF4444)
+internal val StatusSuccess = Color(0xFF10B981)
+internal val StatusError   = Color(0xFFEF4444)
 
 // ── Theme ──────────────────────────────────────────────────────────────────────
 
@@ -110,7 +125,44 @@ class MainActivity : ComponentActivity() {
         setContent {
             ZVideoProTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = Navy900) {
-                    DownloaderScreen(initialUrl)
+                    val vm: GifEditorViewModel = viewModel()
+                    val screen by vm.screen.collectAsState()
+                    val exportState by vm.exportState.collectAsState()
+
+                    BackHandler(enabled = screen !is AppScreen.Downloader) { vm.onBack() }
+
+                    Crossfade(targetState = screen, label = "screen") { current ->
+                        when (current) {
+                            is AppScreen.Downloader -> DownloaderScreen(
+                                initialUrl    = initialUrl,
+                                onMakeGif     = { file -> vm.start(GifSource.LocalFile(file)) },
+                                onVideoPicked = { uri -> vm.start(GifSource.Picked(uri)) }
+                            )
+
+                            is AppScreen.GifEditor -> GifEditorScreen(
+                                vm     = vm,
+                                source = current.source,
+                                onBack = { vm.onBack() }
+                            )
+
+                            is AppScreen.GifResult -> {
+                                val done = exportState as? ExportState.Done
+                                if (done == null) {
+                                    // Defensive: this route is only entered once Done is set.
+                                    LaunchedEffect(Unit) { vm.goHome() }
+                                } else {
+                                    GifResultScreen(
+                                        gif        = done.file,
+                                        sizeBytes  = done.sizeBytes,
+                                        durationMs = vm.durationMs,
+                                        outSize    = GifSpec.SIZE,
+                                        onShare    = { shareGif(done.file) },
+                                        onDone     = { vm.goHome() }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -119,7 +171,11 @@ class MainActivity : ComponentActivity() {
     // ── Screen ──────────────────────────────────────────────────────────────────
 
     @Composable
-    fun DownloaderScreen(initialUrl: String?) {
+    fun DownloaderScreen(
+        initialUrl: String?,
+        onMakeGif: (File) -> Unit,
+        onVideoPicked: (Uri) -> Unit
+    ) {
         val context = LocalContext.current
         val clipboardManager = remember { context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager }
 
@@ -135,8 +191,17 @@ class MainActivity : ComponentActivity() {
         var speedText        by remember { mutableStateOf("—") }
         var etaText          by remember { mutableStateOf("—") }
         var downloadedFile   by remember { mutableStateOf<File?>(null) }
+        var downloadedCache  by remember { mutableStateOf<File?>(null) }
+        var ytdlpVersion     by remember { mutableStateOf<String?>(null) }
+        var isUpdating       by remember { mutableStateOf(false) }
 
         val isCompact = LocalConfiguration.current.screenWidthDp < 400
+
+        // Photo Picker: permissionless on every API level. On 24-29 it transparently falls
+        // back to ACTION_OPEN_DOCUMENT, which is also permissionless.
+        val pickVideo = rememberLauncherForActivityResult(
+            ActivityResultContracts.PickVisualMedia()
+        ) { uri -> if (uri != null) onVideoPicked(uri) }
 
         // ── Init ──
         LaunchedEffect(Unit) {
@@ -144,11 +209,14 @@ class MainActivity : ComponentActivity() {
                 try {
                     YoutubeDL.getInstance().init(applicationContext)
                     FFmpeg.getInstance().init(applicationContext)
-                    withContext(Dispatchers.Main) { statusText = "Checking for updates…" }
-                    YoutubeDL.getInstance()
-                        .updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+
+                    // Deliberately NOT updating yt-dlp here: a slow or offline network would
+                    // delay first paint and, worse, fail init entirely even though the already
+                    // installed binary works fine. Updates are manual — see YtdlpVersionRow.
+                    val version = runCatching { YoutubeDL.getInstance().version(applicationContext) }.getOrNull()
 
                     withContext(Dispatchers.Main) {
+                        ytdlpVersion = version
                         isInitializing = false
                         isReady = true
                         statusText = if (activeUrl != null)
@@ -185,11 +253,12 @@ class MainActivity : ComponentActivity() {
                     if (speed   != null) speedText = speed
                     if (eta     != null) etaText   = eta
                 },
-                onComplete = { success, file ->
-                    isDownloading  = false
-                    isComplete     = success
-                    hasError       = !success
-                    downloadedFile = file
+                onComplete = { success, file, cacheFile ->
+                    isDownloading   = false
+                    isComplete      = success
+                    hasError        = !success
+                    downloadedFile  = file
+                    downloadedCache = cacheFile
                 }
             )
         }
@@ -209,7 +278,21 @@ class MainActivity : ComponentActivity() {
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 AppHeader()
-                Spacer(Modifier.height(if (isCompact) 16.dp else 24.dp))
+                Spacer(Modifier.height(10.dp))
+
+                YtdlpVersionRow(
+                    version    = ytdlpVersion,
+                    isUpdating = isUpdating,
+                    enabled    = isReady && !isDownloading && !isUpdating,
+                    onUpdate   = {
+                        isUpdating = true
+                        runYtdlpUpdate { newVersion ->
+                            isUpdating = false
+                            if (newVersion != null) ytdlpVersion = newVersion
+                        }
+                    }
+                )
+                Spacer(Modifier.height(if (isCompact) 12.dp else 18.dp))
 
                 HeroIcon(
                     isDownloading = isDownloading,
@@ -267,6 +350,47 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.height(20.dp))
                 }
 
+                // Pick a local video for the GIF editor
+                if (isReady && !isDownloading && !isComplete) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Navy700)
+                            .border(1.dp, Navy500, RoundedCornerShape(16.dp))
+                            .clickable {
+                                pickVideo.launch(
+                                    PickVisualMediaRequest(
+                                        ActivityResultContracts.PickVisualMedia.VideoOnly
+                                    )
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VideoLibrary,
+                                contentDescription = "Pick a video",
+                                tint = TextSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                "Pick a Video to GIF",
+                                style = TextStyle(
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextSecondary
+                                )
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(20.dp))
+                }
+
                 // Status Message
                 StatusLabel(statusText = statusText, hasError = hasError, isComplete = isComplete)
                 Spacer(Modifier.height(20.dp))
@@ -301,6 +425,11 @@ class MainActivity : ComponentActivity() {
                 ) {
                     SuccessBanner(
                         downloadedFile = downloadedFile,
+                        onMakeGif      = {
+                            // Prefer the cache copy: app-private, so it is readable without
+                            // any permission on every API level.
+                            (downloadedCache ?: downloadedFile)?.let(onMakeGif)
+                        },
                         onOpenFolder   = { openDirectory() },
                         onDownloadAnother = {
                             isComplete = false
@@ -314,6 +443,42 @@ class MainActivity : ComponentActivity() {
     }
 
     // ── Components ──────────────────────────────────────────────────────────────
+
+    @Composable
+    private fun YtdlpVersionRow(
+        version: String?,
+        isUpdating: Boolean,
+        enabled: Boolean,
+        onUpdate: () -> Unit
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment     = Alignment.CenterVertically
+        ) {
+            Text(
+                "yt-dlp ${version ?: "—"}",
+                style = TextStyle(
+                    fontSize   = 10.sp,
+                    color      = TextMuted,
+                    fontFamily = FontFamily.Monospace
+                )
+            )
+            Text(
+                "·",
+                style = TextStyle(fontSize = 10.sp, color = TextMuted)
+            )
+            Text(
+                if (isUpdating) "Updating…" else "Update",
+                style = TextStyle(
+                    fontSize   = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    color      = if (enabled) Blue400 else TextMuted,
+                    fontFamily = FontFamily.Monospace
+                ),
+                modifier = Modifier.clickable(enabled = enabled, onClick = onUpdate)
+            )
+        }
+    }
 
     @Composable
     private fun AmbientOrbs() {
@@ -634,6 +799,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun SuccessBanner(
         downloadedFile: File?,
+        onMakeGif: () -> Unit,
         onOpenFolder: () -> Unit,
         onDownloadAnother: () -> Unit
     ) {
@@ -703,6 +869,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Blue500.copy(alpha = 0.15f))
+                    .border(0.5.dp, Blue500.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                    .clickable(enabled = downloadedFile != null, onClick = onMakeGif),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    "✦  Make GIF",
+                    style = TextStyle(
+                        fontSize   = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color      = Blue400
+                    )
+                )
+            }
+
             Row(
                 modifier              = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -756,17 +942,98 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // ── Open Directory ──────────────────────────────────────────────────────────
+// ── yt-dlp Manual Update ────────────────────────────────────────────────────
+
+    /**
+     * Runs a yt-dlp update on demand. Deliberately isolated from the init/download error
+     * state: a failed check must never leave the app unusable, it just keeps the binary
+     * that is already installed.
+     */
+    private fun runYtdlpUpdate(onDone: (String?) -> Unit) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val message: String
+            var newVersion: String?
+            try {
+                val status = YoutubeDL.getInstance()
+                    .updateYoutubeDL(applicationContext, YoutubeDL.UpdateChannel.STABLE)
+                newVersion = YoutubeDL.getInstance().version(applicationContext)
+                message = when (status) {
+                    YoutubeDL.UpdateStatus.DONE -> "✓ Updated to ${newVersion ?: "latest"}"
+                    else                        -> "Already up to date"
+                }
+            } catch (e: Exception) {
+                Log.w("ZVideoPro", "yt-dlp update failed", e)
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Update failed — using installed version",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    onDone(null)
+                }
+                return@launch
+            }
+
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+                onDone(newVersion)
+            }
+        }
+    }
+
+// ── GIF Share / Open ────────────────────────────────────────────────────────
+
+    private fun shareGif(gif: File) {
+        try {
+            startActivity(Intent.createChooser(GifOutput.shareIntent(this, gif), "Share GIF"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "No app available to share GIFs", Toast.LENGTH_SHORT).show()
+            Log.w("ZVideoPro", "GIF share failed", e)
+        }
+    }
+
+    private fun openGif(gif: File) {
+        try {
+            startActivity(GifOutput.viewIntent(this, gif))
+        } catch (e: Exception) {
+            Toast.makeText(this, "No app available to open GIFs", Toast.LENGTH_SHORT).show()
+            Log.w("ZVideoPro", "GIF open failed", e)
+        }
+    }
+
+// ── Open Directory ──────────────────────────────────────────────────────────
 
     private fun openDirectory() {
+        // The standard path to your folder
+        val folder = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            "Z_Videos"
+        )
+
+        // Modern Android (API 26+) specific URI format to target a sub-folder
+        // "primary" refers to internal storage. "%2F" is the URL-encoded slash.
+        val safUri = Uri.parse("content://com.android.externalstorage.documents/document/primary:Download%2FZ_Videos")
+
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(safUri, "vnd.android.document/directory")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION
+        }
+
         try {
-            // This natively asks Android to open the user's Downloads directory/app
-            val intent = Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            // Try the modern direct-folder route first
             startActivity(intent)
         } catch (e: Exception) {
-            Toast.makeText(this, "Could not open File Manager", Toast.LENGTH_SHORT).show()
-            Log.e("ZVideoPro", "Failed to open directory", e)
+            // Fallback for older Android versions or custom manufacturer file managers (like Samsung/Xiaomi)
+            try {
+                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    setDataAndType(Uri.fromFile(folder), "*/*")
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                startActivity(Intent.createChooser(fallbackIntent, "Open Folder"))
+            } catch (e2: Exception) {
+                Toast.makeText(this, "Could not open File Manager", Toast.LENGTH_SHORT).show()
+                Log.e("ZVideoPro", "Failed to open directory", e2)
+            }
         }
     }
 
@@ -802,7 +1069,7 @@ class MainActivity : ComponentActivity() {
         url: String,
         formatArg: String,
         onProgressUpdate: (String, Float?, String?, String?) -> Unit,
-        onComplete: (Boolean, File?) -> Unit
+        onComplete: (Boolean, File?, File?) -> Unit
     ) {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
@@ -852,7 +1119,10 @@ class MainActivity : ComponentActivity() {
                     val finalPublicFile = File(publicDownloadsDir, resultFile.name)
 
                     resultFile.copyTo(finalPublicFile, overwrite = true)
-                    resultFile.delete() // Clean up temp
+                    // Deliberately NOT deleting resultFile: the cache copy is app-private,
+                    // so the GIF editor can read it without any storage permission on any
+                    // API level, unlike the public Downloads copy. yt_temp is wiped at the
+                    // start of the next download, so this costs nothing long term.
 
                     try {
                         notifyMediaStore(finalPublicFile)
@@ -862,20 +1132,20 @@ class MainActivity : ComponentActivity() {
 
                     withContext(Dispatchers.Main) {
                         onProgressUpdate("Download Complete!", 100f, "—", "—")
-                        onComplete(true, finalPublicFile)
+                        onComplete(true, finalPublicFile, resultFile)
                         Toast.makeText(this@MainActivity, "✓ Saved to Downloads/Z_Videos", Toast.LENGTH_SHORT).show()
                     }
                 } else {
                     withContext(Dispatchers.Main) {
                         onProgressUpdate("Error: Final file not found.", null, null, null)
-                        onComplete(false, null)
+                        onComplete(false, null, null)
                     }
                 }
 
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     onProgressUpdate("Error: Download Failed", null, null, null)
-                    onComplete(false, null)
+                    onComplete(false, null, null)
                     Log.e("ZVideoPro", "Download failed", e)
                 }
             }

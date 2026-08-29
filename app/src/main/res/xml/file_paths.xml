@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Only the gifs/ subdirectories are exposed. Never widen this to path="." — the cache dir
+  also holds yt_temp/ and the yt-dlp payload, which must not be readable by whatever app
+  the user shares a GIF to.
+-->
+<paths>
+    <cache-path name="gifs" path="gifs/" />
+    <files-path name="gifs_files" path="gifs/" />
+</paths>
